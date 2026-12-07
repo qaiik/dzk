@@ -1,0 +1,1 @@
+{"version":3,"file":"outgoingPacketParameters.d.ts","sourceRoot":"","sources":["../../src/types/outgoingPacketParameters.ts"],"names":[],"mappings":"AASA,eAAO,MAAM,eAAe,QAA4C,CAAC;AAEzE,MAAM,WAAW,wBAAwB;IACrC,QAAQ,EAAE,UAAU,CAAC;IACrB,gBAAgB,EAAE,UAAU,CAAC;IAC7B,UAAU,EAAE,UAAU,CAAC;IACvB,eAAe,EAAE,UAAU,CAAC;CAC/B;AAED,wBAAgB,oBAAoB,CAAC,CAAC,EAAE,wBAAwB,GAAG,UAAU,CAgC5E"}
