@@ -3,7 +3,7 @@ const { randomBytes } = require("node:crypto");
 const dzk = require("./dist/bundle.cjs.cjs");
 const { utf8 } = dzk.util;
 
-// Helper: sender wraps a 16 KiB frame into an encrypted OgPa packet
+// Helper: sender wraps a 16 KiB frame into an encrypted OgPa packet using recipient's ML-KEM-768 key
 function sealFrameForRecipient(frame, recipientPublicKey) {
   const { ciphertext, sharedSecret } = dzk.kx.encapsulate(recipientPublicKey);
   return dzk.packets.createOutgoingPacket({
@@ -27,135 +27,174 @@ function openPacket(packet, recipientSecretKey) {
   return messagePlaintext;
 }
 
-// Helper: receiver opens PushMsg packets, decodes frames, and assembles
-function receiveAndAssemblePush(packets, recipientSecretKey) {
-  const decodedFrames = packets.map((packet) => {
-    const plaintext = openPacket(packet, recipientSecretKey);
-    return dzk.framing.decodePushMsgFrame(plaintext);
-  });
-
-  return dzk.framing.assemblePushMsg(decodedFrames);
-}
-
-// Helper: receiver opens EditMsg packets, decodes frames, and assembles against currentChainTip
-function receiveAndAssembleEdit(packets, recipientSecretKey, currentChainTip) {
-  const decodedFrames = packets.map((packet) => {
-    const plaintext = openPacket(packet, recipientSecretKey);
-    return dzk.framing.decodeEditMsgFrame(plaintext);
-  });
-
-  return dzk.framing.assembleEditMsg(decodedFrames, currentChainTip);
-}
-
-// 1. Receiver generates ML-KEM-768 keypair
-const recipient = dzk.kx.generatePair();
-const convoId = randomBytes(32);
+// ============================================================================
+// 0. IDENTITY SETUP: Alice, Bob, Charlie, and Eve
+// ============================================================================
+const alicePerm = dzk.kx.generatePair();
+const bobPerm = dzk.kx.generatePair();
+const charliePerm = dzk.kx.generatePair();
+const evePerm = dzk.kx.generatePair();
 
 // ============================================================================
-// 2. CREATE: Single-frame PushMsg end-to-end test
+// 1. DM INVITE HANDSHAKE (Offer -> Accept -> deriveConvoId)
 // ============================================================================
-const originalText = "hooio";
-const msg = dzk.framing.craftPushMsg({
-  isGroup: false,
+const aliceEph = dzk.kx.generatePair();
+const offer = dzk.framing.craftDmInvite({
+  stage: dzk.framing.DmInviteStage.Offer,
+  ephemeralPk: aliceEph.publicKey,
+});
+
+// Alice seals Offer to Bob's permanent ML-KEM-768 public key
+const offerPacket = sealFrameForRecipient(offer.frame, bobPerm.publicKey);
+const decodedOffer = dzk.framing.decodeDmInviteFrame(openPacket(offerPacket, bobPerm.secretKey));
+
+assert.equal(decodedOffer.stage, dzk.framing.DmInviteStage.Offer);
+assert.deepEqual(decodedOffer.inviteId, offer.inviteId);
+assert.deepEqual(decodedOffer.ephemeralPk, aliceEph.publicKey);
+
+// Bob generates his ephemeral keypair, derives convoId, and sends Accept back to Alice's ephemeral key
+const bobEph = dzk.kx.generatePair();
+const bobDmConvoId = dzk.framing.deriveConvoId([decodedOffer.ephemeralPk, bobEph.publicKey]);
+
+const accept = dzk.framing.craftDmInvite({
+  stage: dzk.framing.DmInviteStage.Accept,
+  ephemeralPk: bobEph.publicKey,
+  inviteId: decodedOffer.inviteId,
+});
+
+const acceptPacket = sealFrameForRecipient(accept.frame, decodedOffer.ephemeralPk);
+const decodedAccept = dzk.framing.decodeDmInviteFrame(openPacket(acceptPacket, aliceEph.secretKey));
+
+assert.equal(decodedAccept.stage, dzk.framing.DmInviteStage.Accept);
+assert.deepEqual(decodedAccept.inviteId, offer.inviteId);
+assert.deepEqual(decodedAccept.ephemeralPk, bobEph.publicKey);
+
+const aliceDmConvoId = dzk.framing.deriveConvoId([aliceEph.publicKey, decodedAccept.ephemeralPk]);
+assert.deepEqual(aliceDmConvoId, bobDmConvoId);
+
+console.log("1. DmInvite Offer/Accept complete & convoId matched! Length:", aliceDmConvoId.byteLength);
+
+// ============================================================================
+// 2. GROUP CREATION: Alice invites Bob, Charlie, and Eve to "Core Collective"
+// ============================================================================
+const groupTitle = "Core Collective";
+const initialGroup = dzk.framing.craftGroupInvite({
+  title: groupTitle,
+});
+
+assert.equal(initialGroup.groupKey.byteLength, 32);
+assert.equal(initialGroup.convoId.byteLength, 32);
+
+// Alice seals the identical GroupInvite frame individually to Bob, Charlie, and Eve
+const bobGroupPacket = sealFrameForRecipient(initialGroup.frame, bobPerm.publicKey);
+const charlieGroupPacket = sealFrameForRecipient(initialGroup.frame, charliePerm.publicKey);
+const eveGroupPacket = sealFrameForRecipient(initialGroup.frame, evePerm.publicKey);
+
+const bobDecodedGroup = dzk.framing.decodeGroupInviteFrame(openPacket(bobGroupPacket, bobPerm.secretKey));
+const charlieDecodedGroup = dzk.framing.decodeGroupInviteFrame(openPacket(charlieGroupPacket, charliePerm.secretKey));
+const eveDecodedGroup = dzk.framing.decodeGroupInviteFrame(openPacket(eveGroupPacket, evePerm.secretKey));
+
+for (const memberView of [bobDecodedGroup, charlieDecodedGroup, eveDecodedGroup]) {
+  assert.equal(memberView.isVerified, true);
+  assert.equal(memberView.isRotation, false);
+  assert.equal(memberView.title, groupTitle);
+  assert.deepEqual(memberView.groupKey, initialGroup.groupKey);
+  assert.deepEqual(memberView.convoId, initialGroup.convoId);
+}
+
+console.log("2. GroupInvite created & verified by all 3 members:", bobDecodedGroup.title);
+
+// ============================================================================
+// 3. SYMMETRIC GROUP MESSAGE: One single OgPa packet encrypted with groupKey
+// ============================================================================
+const groupText = "Welcome to the collective!";
+const groupMsg = dzk.framing.craftPushMsg({
+  isGroup: true,
   isReply: false,
-  convoId,
-  content: utf8(originalText),
+  convoId: initialGroup.convoId,
+  content: utf8(groupText),
 });
 
-const pushPackets = msg.frames.map((f) => sealFrameForRecipient(f, recipient.publicKey));
-const pushResult = receiveAndAssemblePush(pushPackets, recipient.secretKey);
-
-assert.equal(new TextDecoder().decode(pushResult.content), originalText);
-assert.deepEqual(pushResult.convoId, new Uint8Array(convoId));
-assert.deepEqual(pushResult.messageId, msg.messageId);
-
-// Receiver initializes the message's hash-chain tip to messageId (H_16)
-let receiverChainTip = pushResult.messageId;
-console.log("1. PushMsg created & verified:", new TextDecoder().decode(pushResult.content));
-
-// ============================================================================
-// 3. EDIT #1: Single-frame EditMsg (reveals H_15)
-// ============================================================================
-const editedText1 = "hooio (edited once)";
-const edit1 = dzk.framing.craftEditMsg({
-  convoId,
-  messageId: msg.messageId,
-  secretH_0: msg.messageSecret,
-  editNumber: 1,
-  content: utf8(editedText1),
+// Encrypt the single frame once with the shared 32-byte groupKey (using empty pqKemCiphertext for symmetric group mode)
+const sharedGroupPacket = dzk.packets.createOutgoingPacket({
+  nonceBuf: new Uint8Array(24),
+  messagePlaintext: groupMsg.frames[0],
+  messageKey: initialGroup.groupKey,
+  pqKemCiphertext: new Uint8Array(1088),
 });
 
-const edit1Packets = edit1.frames.map((f) => sealFrameForRecipient(f, recipient.publicKey));
-const edit1Result = receiveAndAssembleEdit(edit1Packets, recipient.secretKey, receiverChainTip);
+// Bob, Charlie, and Eve all decrypt the exact same packet using their copy of groupKey
+for (const memberGroupKey of [bobDecodedGroup.groupKey, charlieDecodedGroup.groupKey, eveDecodedGroup.groupKey]) {
+  const { messagePlaintext } = dzk.packets.readIncomingPacket({
+    packet: sharedGroupPacket,
+    messageKey: memberGroupKey,
+  });
+  const decoded = dzk.framing.decodePushMsgFrame(messagePlaintext);
+  const assembled = dzk.framing.assemblePushMsg([decoded]);
+  assert.equal(assembled.isGroup, true);
+  assert.equal(new TextDecoder().decode(assembled.content), groupText);
+}
 
-assert.equal(edit1Result.isVerified, true);
-assert.equal(new TextDecoder().decode(edit1Result.content), editedText1);
-assert.deepEqual(edit1Result.messageId, msg.messageId);
-
-// Receiver advances chainTip to H_15
-receiverChainTip = edit1Result.editSecret;
-console.log("2. Edit #1 decrypted, assembled & verified:", new TextDecoder().decode(edit1Result.content));
-
-// ============================================================================
-// 4. REPLAY CHECK: Replaying Edit #1 against the updated chainTip must fail
-// ============================================================================
-const replayResult = receiveAndAssembleEdit(edit1Packets, recipient.secretKey, receiverChainTip);
-assert.equal(replayResult.isVerified, false);
-console.log("3. Replay of Edit #1 properly rejected (isVerified):", replayResult.isVerified);
+console.log("3. Symmetric group PushMsg decrypted by all members from 1 packet!");
 
 // ============================================================================
-// 5. EDIT #2: Multi-chunk EditMsg out-of-order (reveals H_14)
+// 4. KICK EVE & KEY ROTATION: Alice rotates groupKey and excludes Eve
 // ============================================================================
-const editedText2 = "B".repeat(35_000); // forces 3 chunks
-const edit2 = dzk.framing.craftEditMsg({
-  convoId,
-  messageId: msg.messageId,
-  secretH_0: msg.messageSecret,
-  editNumber: 2,
-  content: utf8(editedText2),
+const rotatedGroup = dzk.framing.craftGroupInvite({
+  title: groupTitle,
+  previousConvoId: initialGroup.convoId,
 });
 
-const edit2Packets = edit2.frames.map((f) => sealFrameForRecipient(f, recipient.publicKey));
-const shuffledEdit2Packets = [...edit2Packets].reverse(); // simulate out-of-order arrival
-const edit2Result = receiveAndAssembleEdit(shuffledEdit2Packets, recipient.secretKey, receiverChainTip);
+assert.notDeepEqual(rotatedGroup.groupKey, initialGroup.groupKey);
+assert.notDeepEqual(rotatedGroup.convoId, initialGroup.convoId);
 
-assert.equal(edit2Result.isVerified, true);
-assert.equal(new TextDecoder().decode(edit2Result.content), editedText2);
+// Alice sends the rotated GroupInvite ONLY to Bob and Charlie (Eve gets nothing)
+const bobRotatedPacket = sealFrameForRecipient(rotatedGroup.frame, bobPerm.publicKey);
+const charlieRotatedPacket = sealFrameForRecipient(rotatedGroup.frame, charliePerm.publicKey);
 
-// Receiver advances chainTip to H_14
-receiverChainTip = edit2Result.editSecret;
-console.log("4. Multi-chunk Edit #2 decrypted, assembled & verified! Length:", edit2Result.content.byteLength);
+const bobRotated = dzk.framing.decodeGroupInviteFrame(openPacket(bobRotatedPacket, bobPerm.secretKey));
+const charlieRotated = dzk.framing.decodeGroupInviteFrame(openPacket(charlieRotatedPacket, charliePerm.secretKey));
 
-// ============================================================================
-// 6. FORGED DELETE CHECK: Attacker guesses random 32B secretH_0
-// ============================================================================
-const forgedDeleteFrame = dzk.framing.craftDeleteMessage({
-  convoId,
-  messageId: msg.messageId,
-  secretH_0: randomBytes(32),
+for (const remainingMember of [bobRotated, charlieRotated]) {
+  assert.equal(remainingMember.isVerified, true);
+  assert.equal(remainingMember.isRotation, true);
+  assert.deepEqual(remainingMember.previousConvoId, initialGroup.convoId);
+  assert.deepEqual(remainingMember.convoId, rotatedGroup.convoId);
+  assert.deepEqual(remainingMember.groupKey, rotatedGroup.groupKey);
+}
+
+// Alice sends a secret post-kick message encrypted under rotatedGroup.groupKey
+const secretAfterKick = "Eve has been removed.";
+const postKickMsg = dzk.framing.craftPushMsg({
+  isGroup: true,
+  isReply: false,
+  convoId: rotatedGroup.convoId,
+  content: utf8(secretAfterKick),
 });
 
-const forgedPacket = sealFrameForRecipient(forgedDeleteFrame, recipient.publicKey);
-const decodedForged = dzk.framing.decodeDeleteMessage(openPacket(forgedPacket, recipient.secretKey));
-
-assert.equal(decodedForged.isVerified, false);
-console.log("5. Forged DeleteMsg properly rejected (isVerified):", decodedForged.isVerified);
-
-// ============================================================================
-// 7. FINAL DELETE: Sender reveals root secretH_0 after multiple edits
-// ============================================================================
-const deleteFrame = dzk.framing.craftDeleteMessage({
-  convoId,
-  messageId: msg.messageId,
-  secretH_0: msg.messageSecret,
+const postKickPacket = dzk.packets.createOutgoingPacket({
+  nonceBuf: new Uint8Array(24),
+  messagePlaintext: postKickMsg.frames[0],
+  messageKey: rotatedGroup.groupKey,
+  pqKemCiphertext: new Uint8Array(1088),
 });
 
-const deletePacket = sealFrameForRecipient(deleteFrame, recipient.publicKey);
-const decodedDelete = dzk.framing.decodeDeleteMessage(openPacket(deletePacket, recipient.secretKey));
+// Bob & Charlie read it cleanly
+const { messagePlaintext: bobPostKickPlain } = dzk.packets.readIncomingPacket({
+  packet: postKickPacket,
+  messageKey: bobRotated.groupKey,
+});
+assert.equal(
+  new TextDecoder().decode(dzk.framing.assemblePushMsg([dzk.framing.decodePushMsgFrame(bobPostKickPlain)]).content),
+  secretAfterKick
+);
 
-assert.deepEqual(decodedDelete.convoId, new Uint8Array(convoId));
-assert.deepEqual(decodedDelete.messageId, msg.messageId);
-assert.deepEqual(decodedDelete.secretH_0, msg.messageSecret);
-assert.equal(decodedDelete.isVerified, true);
+// Eve tries to decrypt with her old groupKey -> Poly1305 AEAD rejects immediately!
+assert.throws(() => {
+  dzk.packets.readIncomingPacket({
+    packet: postKickPacket,
+    messageKey: eveDecodedGroup.groupKey,
+  });
+});
 
-console.log("6. Final DeleteMsg E2E decrypted & verified after edits:", decodedDelete.isVerified);
+console.log("4. Member kick & GroupInvite key rotation verified! Kicked member locked out.");

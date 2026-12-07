@@ -3,6 +3,8 @@ export declare const Opcodes: {
     readonly PushMsg: 1;
     readonly EditMsg: 2;
     readonly DeleteMsg: 3;
+    readonly DmInvite: 4;
+    readonly GroupInvite: 5;
 };
 export declare function padFrame(frame: Uint8Array, offset: number): Uint8Array;
 export declare function createCoverFrame(): Uint8Array;

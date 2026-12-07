@@ -7,7 +7,10 @@ export const Opcodes = {
     PushMsg: 0x01,
     EditMsg: 0x02,
     DeleteMsg: 0x03,
+    DmInvite: 0x04,
+    GroupInvite: 0x05,
 } as const;
+
 
 export function padFrame(frame: Uint8Array, offset: number): Uint8Array {
     if (offset < sizes.MessagePlaintext) {
